@@ -2,6 +2,7 @@
   "name": "rwx-mcp",
   "version": "0.1.0",
   "description": "Self-hostable scoped Read/Write/Execute MCP server (Streamable HTTP) with OAuth 2.1 + path jail + bwrap sandbox",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "rwx-mcp": "./bin/rwx-mcp.ts"
