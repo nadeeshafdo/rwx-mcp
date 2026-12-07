@@ -1,0 +1,23 @@
+{
+  "name": "rwx-mcp",
+  "version": "0.1.0",
+  "description": "Self-hostable scoped Read/Write/Execute MCP server (Streamable HTTP) with OAuth 2.1 + path jail + bwrap sandbox",
+  "type": "module",
+  "bin": {
+    "rwx-mcp": "./bin/rwx-mcp.ts"
+  },
+  "scripts": {
+    "start": "bun run bin/rwx-mcp.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "hono": "^4.13.23",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}
