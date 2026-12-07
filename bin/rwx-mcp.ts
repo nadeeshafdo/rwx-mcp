@@ -44,6 +44,7 @@ async function main(): Promise<void> {
   const server = Bun.serve({
     hostname: opts.host,
     port: opts.port,
+    idleTimeout: 120,
     fetch: app.fetch,
   });
 

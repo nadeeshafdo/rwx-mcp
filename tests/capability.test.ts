@@ -22,6 +22,7 @@ async function listToolsFor(flags: { read: boolean; write: boolean; execute: boo
     write: flags.write,
     execute: flags.execute,
     allowUnsafeShell: true,
+    allowNet: false,
   });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0.0.0" }, { capabilities: {} });
@@ -56,7 +57,7 @@ test("-x only exposes execute tool via MCP", async () => {
 
 test("calling unregistered tool fails", async () => {
   const r = root();
-  const server = createMcpServer({ rootRealPath: r, read: true, write: false, execute: false, allowUnsafeShell: true });
+  const server = createMcpServer({ rootRealPath: r, read: true, write: false, execute: false, allowUnsafeShell: true, allowNet: false });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0.0.0" }, { capabilities: {} });
   await Promise.all([server.connect(serverT), client.connect(clientT)]);

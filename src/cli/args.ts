@@ -17,6 +17,7 @@ export const CliOptionsSchema = z.object({
   publicUrl: z.string().optional(),
   allowUnsafeShell: z.boolean().default(false),
   allowSystemRoot: z.boolean().default(false),
+  allowNet: z.boolean().default(false),
 });
 
 export type CliOptions = z.infer<typeof CliOptionsSchema>;
@@ -37,6 +38,8 @@ SECURITY:
   - Shell execution prefers bwrap (bubblewrap) sandbox with read-only
     system binds and only --root mounted (rw iff -w else ro). Without
     bwrap you must pass --allow-unsafe-shell to acknowledge the risk.
+    Sandboxed commands run WITHOUT network access (--unshare-net) and
+    with a scrubbed environment (HOME=/tmp) unless --allow-net is passed.
   - OAuth 2.1 (PKCE S256) + optional static Bearer fallback. Secrets are
     stored only as argon2id hashes (mode 0600). Never run as root with
     --allow-system-root unless you understand the blast radius.
@@ -55,6 +58,8 @@ OPTIONS:
                              (default: http://<host>:<port>)
       --allow-unsafe-shell   Allow -x without bwrap sandbox (loud warning)
       --allow-system-root    Allow --root / (drive root)
+      --allow-net            Allow sandboxed commands network access
+                             (default: network isolated via --unshare-net)
 
 EXAMPLES:
   rwx-mcp -d "/tmp/testing" -rwx
@@ -92,6 +97,7 @@ export function parseArgs(argv: string[]): CliOptions {
   let publicUrl: string | undefined;
   let allowUnsafeShell = false;
   let allowSystemRoot = false;
+  let allowNet = false;
 
   const needValue = (flag: string, i: number): string => {
     const v = argv[i];
@@ -139,6 +145,7 @@ export function parseArgs(argv: string[]): CliOptions {
       publicUrl = arg.slice("--public-url=".length);
     } else if (arg === "--allow-unsafe-shell") allowUnsafeShell = true;
     else if (arg === "--allow-system-root") allowSystemRoot = true;
+    else if (arg === "--allow-net") allowNet = true;
     else if (/^-[rwxhvc]+$/.test(arg)) {
       // short-flag clustering: -rw, -rwx, -rx etc.
       for (const ch of arg.slice(1)) {
@@ -176,6 +183,7 @@ export function parseArgs(argv: string[]): CliOptions {
       publicUrl,
       allowUnsafeShell,
       allowSystemRoot,
+      allowNet,
     });
   }
 
@@ -234,6 +242,7 @@ export function parseArgs(argv: string[]): CliOptions {
     publicUrl: finalPublicUrl,
     allowUnsafeShell,
     allowSystemRoot,
+    allowNet,
   });
 }
 

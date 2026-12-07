@@ -1,6 +1,5 @@
 import path from "node:path";
 import { realpath, lstat, stat } from "node:fs/promises";
-import { existsSync } from "node:fs";
 
 export class JailError extends Error {
   constructor(message = "Access denied: path is outside the allowed root") {
@@ -23,8 +22,8 @@ function assertNoNullBytes(input: string): void {
 }
 
 function isInside(parent: string, child: string): boolean {
-  if (child === parent) return true;
-  return child.startsWith(parent + path.sep);
+  const prefix = parent.endsWith(path.sep) ? parent : parent + path.sep;
+  return child === parent || child.startsWith(prefix);
 }
 
 /**
@@ -69,19 +68,50 @@ export async function resolveJailedPath(
     return real;
   }
 
-  // write mode: find nearest existing ancestor
+  // write mode: find nearest existing ancestor.
+  // Uses lstat (which never follows symlinks) instead of existsSync so a
+  // DANGLING symlink is observed as a symlink rather than "missing". If the
+  // walk stopped at a dangling link and treated it as missing, writeFile
+  // would later follow it outside the jail (write escape).
   let cursor = normalized;
   const missing: string[] = [];
   for (;;) {
-    if (existsSync(cursor)) break;
-    missing.unshift(path.basename(cursor));
-    const parent = path.dirname(cursor);
-    if (parent === cursor) {
-      throw denied("invalid path");
+    let st: Awaited<ReturnType<typeof lstat>> | null = null;
+    try {
+      st = await lstat(cursor);
+    } catch (e) {
+      // Catch ENOENT only: the path (or a parent) truly does not exist, so
+      // descend one level. Any other error fails closed.
+      if ((e as { code?: string } | null)?.code !== "ENOENT") {
+        throw denied("path is not accessible");
+      }
     }
-    cursor = parent;
-    // Prevent unbounded walk; depth cap
-    if (missing.length > 256) throw denied("path too deep");
+    if (st === null) {
+      missing.unshift(path.basename(cursor));
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        throw denied("invalid path");
+      }
+      cursor = parent;
+      // Prevent unbounded walk; depth cap
+      if (missing.length > 256) throw denied("path too deep");
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      // A symlink directly on the write path would be followed by
+      // writeFile/mkdir/rename. Dangling links cannot be resolved at all;
+      // non-dangling links are resolved and must stay inside the jail.
+      let target: string;
+      try {
+        target = await realpath(cursor);
+      } catch {
+        throw denied("symlink write target is not allowed");
+      }
+      if (!isInside(rootRealPath, target)) {
+        throw denied("symlink write target is not allowed");
+      }
+    }
+    break;
   }
 
   let ancestorReal: string;
@@ -104,10 +134,55 @@ export async function resolveJailedPath(
   // Reconstruct final path: ancestorReal + missing tail
   const finalPath = missing.length > 0 ? path.join(ancestorReal, ...missing) : ancestorReal;
   const finalNorm = path.normalize(finalPath);
-  if (!isInside(rootRealPath, finalNorm) && finalNorm !== rootRealPath) {
+  if (!isInside(rootRealPath, finalNorm)) {
     throw denied("path escapes the allowed root");
   }
   return finalNorm;
+}
+
+/**
+ * Resolve a user-supplied path for operations that act on the leaf itself
+ * (delete/move): the PARENT directory must exist and resolve inside the
+ * jail (via realpath + symlink-component walk), the final segment must not
+ * be "." or "..", and the result is parentReal + leaf WITHOUT following
+ * the leaf if the leaf itself is a symlink — so deleting/moving a link
+ * affects only the link, never its target.
+ */
+export async function resolveJailedLeafNoFollow(
+  rootRealPath: string,
+  userInputPath: string,
+): Promise<string> {
+  assertNoNullBytes(userInputPath);
+  assertNoNullBytes(rootRealPath);
+
+  let joined: string;
+  if (path.isAbsolute(userInputPath)) {
+    // Treat absolute user input as jail-relative, mirroring resolveJailedPath.
+    const rel = userInputPath.replace(/^[/\\]+/, "");
+    joined = path.join(rootRealPath, rel);
+  } else {
+    joined = path.join(rootRealPath, userInputPath);
+  }
+  const normalized = path.normalize(joined);
+  const leaf = path.basename(normalized);
+  if (leaf === "" || leaf === "." || leaf === "..") {
+    throw denied("invalid path");
+  }
+  const parentDir = path.dirname(normalized);
+  let parentReal: string;
+  try {
+    parentReal = await realpath(parentDir);
+  } catch {
+    throw denied("path is not accessible");
+  }
+  if (!isInside(rootRealPath, parentReal)) {
+    throw denied("path escapes the allowed root");
+  }
+  // Walk the unresolved parent so intermediate symlink components are
+  // actually inspected (parentReal is already fully resolved and would
+  // hide them from the component walk).
+  await assertNoEscapeSymlink(rootRealPath, parentDir);
+  return path.join(parentReal, leaf);
 }
 
 /** Synchronous variant used in hot paths where async is inconvenient (best-effort). */
@@ -124,7 +199,7 @@ export function resolveJailedPathSync(
     joined = path.join(rootRealPath, userInputPath);
   }
   const normalized = path.normalize(joined);
-  if (!isInside(rootRealPath, normalized) && normalized !== rootRealPath) {
+  if (!isInside(rootRealPath, normalized)) {
     throw denied("path escapes the allowed root");
   }
   return normalized;
@@ -134,9 +209,9 @@ async function assertNoEscapeSymlink(rootRealPath: string, existingPath: string)
   // Walk from root to existingPath; if any component is a symlink, resolve
   // the full prefix and ensure it stays inside the jail.
   const rel = path.relative(rootRealPath, existingPath);
-  if (rel === "" || rel.startsWith("..")) {
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`)) {
     // existingPath is root itself or outside (outside already rejected)
-    if (rel.startsWith("..")) throw denied("path escapes the allowed root");
+    if (rel !== "") throw denied("path escapes the allowed root");
     return;
   }
   const parts = rel.split(path.sep).filter((p) => p !== "");
@@ -165,7 +240,7 @@ async function assertNoEscapeSymlink(rootRealPath: string, existingPath: string)
       } catch {
         throw denied("symlink target is not accessible");
       }
-      if (!isInside(rootRealPath, real) && real !== rootRealPath) {
+      if (!isInside(rootRealPath, real)) {
         throw denied("symlink escapes the allowed root");
       }
       // Since symlinks can redirect the remainder, we must resolve the
@@ -178,7 +253,7 @@ async function assertNoEscapeSymlink(rootRealPath: string, existingPath: string)
       const fullReal = await realpath(existingPath).catch(() => {
         throw denied("path is not accessible");
       });
-      if (!isInside(rootRealPath, fullReal) && fullReal !== rootRealPath) {
+      if (!isInside(rootRealPath, fullReal)) {
         throw denied("symlink escapes the allowed root");
       }
       void remapped;

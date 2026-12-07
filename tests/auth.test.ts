@@ -74,13 +74,14 @@ test("OAuth 2.1 PKCE flow succeeds", async () => {
   expect(loc).toContain("https://client.example/cb");
   const code = new URL(loc).searchParams.get("code");
   expect(code).toBeTruthy();
-  // Exchange via token endpoint
+  // Exchange via token endpoint (confidential client: secret required)
   const tokenForm = new URLSearchParams({
     grant_type: "authorization_code",
     code: code as string,
     redirect_uri: "https://client.example/cb",
     client_id: "test-client",
     code_verifier: verifier,
+    client_secret: clientSecret,
   });
   const tokRes = await app.request("/oauth/token", {
     method: "POST",
@@ -152,6 +153,7 @@ test("buildApp /mcp unauthenticated returns 401 with metadata header (integratio
       publicUrl: "http://127.0.0.1:3999",
       allowUnsafeShell: false,
       allowSystemRoot: false,
+      allowNet: false,
     });
     const res = await app.request("/mcp", { method: "POST", body: "{}" });
     expect(res.status).toBe(401);

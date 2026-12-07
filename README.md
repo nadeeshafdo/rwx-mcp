@@ -2,7 +2,9 @@
 
 Self-hostable scoped **Read/Write/Execute MCP server** CLI, runnable via `bunx rwx-mcp`.
 
-- Streamable HTTP transport at `/mcp` (`POST`, `GET`, `DELETE`) with `Mcp-Session-Id` sessions
+> **Platform: Linux-first.** `rwx-mcp` currently supports Linux only. The `-x` sandbox requires [`bwrap`](https://github.com/containers/bubblewrap) (bubblewrap); macOS and Windows are not supported yet.
+
+- Streamable HTTP transport at `/mcp` in **stateless mode** (`POST` only, `sessionIdGenerator: undefined`, `enableJsonResponse: true`): every request is self-contained JSON, so server restarts, multi-worker cloud MCP clients (Gemini/ChatGPT/Claude Web), and parallel calls never fail with `404 Unknown session`. `GET`/`DELETE /mcp` return `405` with `Allow: POST`.
 - OAuth 2.1 Authorization Server (PKCE `S256`) + Dynamic Client Registration + static Bearer fallback
 - Canonical path jail for every file op + `bwrap` sandbox for shell execution
 - Dynamic MCP tool registration: only flags you pass (`-r`/`-w`/`-x`) appear in `tools/list`
@@ -50,7 +52,8 @@ Remote web clients require HTTPS `--public-url` (warns otherwise).
 
 - `src/security/jail.ts`: `resolveJailedPath(root, input, mode)` rejects null bytes, canonicalizes via `realpath`, verifies containment, checks symlink escapes on write, never leaks host paths.
 - `src/security/sandbox.ts`: `bwrap` with `--ro-bind /usr /bin`, `--proc/--dev/--tmpfs`, `--bind` (rw iff `-w`) or `--ro-bind` root, `--chdir root`, `--unshare-pid --die-with-parent --new-session`. Refuses `-x` without bwrap unless `--allow-unsafe-shell`. Timeout default 30s/max 120s, 256 KiB output cap, env scrubbed to `PATH/HOME/LANG/TERM`.
-- Hono `secureHeaders()`, strict CORS exposing `Mcp-Session-Id` + `WWW-Authenticate`, in-memory rate limiting on `/oauth/*`.
+- `src/mcp/server.ts`: `createMcpServer(...)` builds a fresh scoped server per `POST /mcp` (server caps ∩ token scopes); no sessions are stored anywhere.
+- Hono `secureHeaders()`, strict CORS exposing `Mcp-Session-Id` + `WWW-Authenticate` + `mcp-protocol-version`, in-memory rate limiting on `/oauth/*`.
 
 ## Tools
 
@@ -67,7 +70,7 @@ src/cli/config.ts    --config generator + 0600 loader
 src/security/jail.ts canonical path jail
 src/security/sandbox.ts bwrap executor + fallback guard
 src/auth/oauth.ts    OAuth 2.1 + PKCE + metadata + Bearer middleware
-src/mcp/server.ts    MCP factory + Streamable HTTP session store
+src/mcp/server.ts    MCP factory + per-request scoped tool registration (stateless, zero session state)
 src/mcp/tools.ts     Zod-validated jailed tools
 src/app.ts           Hono assembly (requestId -> secureHeaders -> cors -> rateLimit -> routes)
 tests/               jail red-team, capability isolation, auth, CLI parsing

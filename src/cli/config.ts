@@ -41,18 +41,6 @@ function randomUrlSafe(length: number): string {
   return toUrlSafeBase64(randomBytes(bytesNeeded), length);
 }
 
-function randomOpaque(length: number): string {
-  const alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!@#$%^&*()-+=<>?";
-  const buf = randomBytes(length * 2);
-  let out = "";
-  for (let i = 0; i < buf.length && out.length < length; i++) {
-    const b = buf[i] as number;
-    out += alphabet[b % alphabet.length];
-  }
-  return out;
-}
-
 export interface GeneratedCredentials {
   clientId: string;
   clientSecretPlain: string;
@@ -64,8 +52,9 @@ export async function generateAndSaveConfig(opts?: {
   withStaticBearer?: boolean;
 }): Promise<GeneratedCredentials> {
   const withStatic = opts?.withStaticBearer ?? true;
+  // All secrets strictly URL-safe base64url ([A-Za-z0-9_-], no punctuation).
   const clientId = randomUrlSafe(32);
-  const clientSecretPlain = randomOpaque(256);
+  const clientSecretPlain = randomUrlSafe(256);
   const staticBearerTokenPlain = withStatic ? randomUrlSafe(64) : undefined;
 
   const clientSecretHash = await Bun.password.hash(clientSecretPlain, {
@@ -94,6 +83,9 @@ export async function generateAndSaveConfig(opts?: {
   } catch {
     // best-effort; file was created with 0o600 already
   }
+  // Rotating credentials must revoke everything issued before: fresh JWT
+  // signing key and an empty DCR client registry.
+  resetOAuthState();
   return { clientId, clientSecretPlain, staticBearerTokenPlain, path: p };
 }
 
@@ -105,8 +97,7 @@ export function loadConfig(): StoredConfig | null {
   return StoredConfigSchema.parse(parsed);
 }
 
-export function printCredentialsOnce(creds: GeneratedCredentials): string {
-  const lines = [
+export function printCredentialsOnce(creds: GeneratedCredentials): string {  const lines = [
     "Generated new rwx-mcp credentials.",
     `Config file: ${creds.path} (mode 0600, hashes only)`,
     "",
@@ -122,4 +113,117 @@ export function printCredentialsOnce(creds: GeneratedCredentials): string {
     "The config file contains ONLY argon2id hashes.",
   );
   return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Persistent OAuth state (DCR-registered clients + JWT signing key).
+// Stored in ~/.config/rwx-mcp/oauth-state.json (or $XDG_CONFIG_HOME) with
+// mode 0o600 so server restarts neither invalidate tokens nor drop
+// dynamically registered web MCP clients.
+// ---------------------------------------------------------------------------
+
+export const PersistedClientSchema = z.object({
+  client_id: z.string().min(1),
+  client_secret_hash: z.string().nullable(),
+  redirect_uris: z.array(z.string()),
+  token_endpoint_auth_method: z.string().optional(),
+});
+
+export type PersistedClient = z.infer<typeof PersistedClientSchema>;
+
+/** Hard cap on persisted DCR-registered clients (memory/disk bound). */
+export const MAX_DCR_CLIENTS = 100;
+
+export const OAuthStateFileSchema = z.object({
+  server_secret: z.string().min(1),
+  clients: z.array(PersistedClientSchema).default([]),
+});
+
+export type OAuthStateFile = z.infer<typeof OAuthStateFileSchema>;
+
+export function oauthStatePath(): string {
+  return path.join(configDir(), "oauth-state.json");
+}
+
+export function loadOAuthStateFile(): OAuthStateFile | null {
+  const p = oauthStatePath();
+  if (!existsSync(p)) return null;
+  try {
+    const raw = readFileSync(p, "utf8");
+    return OAuthStateFileSchema.parse(JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+function saveOAuthStateFile(state: OAuthStateFile): void {
+  const dir = configDir();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(oauthStatePath(), JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  try {
+    chmodSync(oauthStatePath(), 0o600);
+  } catch {
+    // best-effort; file was created with 0o600 already
+  }
+}
+
+/** Load-or-create the persistent HMAC signing key for OAuth access tokens. */
+export function getOrCreateJwtSecret(): Buffer {
+  const existing = loadOAuthStateFile();
+  if (existing) {
+    try {
+      const buf = Buffer.from(existing.server_secret, "base64");
+      if (buf.length >= 16) return buf;
+    } catch {
+      // fall through to rotation
+    }
+  }
+  const secret = randomBytes(32);
+  const clients = existing?.clients ?? [];
+  try {
+    saveOAuthStateFile({ server_secret: secret.toString("base64"), clients });
+  } catch {
+    // best-effort: ephemeral secret still works for this boot
+  }
+  return secret;
+}
+
+/** Best-effort load of DCR-registered clients (empty on any failure). */
+export function loadPersistedClients(): PersistedClient[] {
+  return loadOAuthStateFile()?.clients ?? [];
+}
+
+/** Best-effort upsert of one DCR-registered client. Never throws. */
+export function upsertPersistedClient(entry: PersistedClient): boolean {
+  try {
+    const current = loadOAuthStateFile();
+    const secret = current?.server_secret ?? randomBytes(32).toString("base64");
+    const clients = current?.clients ?? [];
+    const idx = clients.findIndex((c) => c.client_id === entry.client_id);
+    if (idx >= 0) {
+      clients[idx] = entry;
+    } else {
+      // Cap persisted registrations; refuse growth past the cap.
+      if (clients.length >= MAX_DCR_CLIENTS) return false;
+      clients.push(entry);
+    }
+    saveOAuthStateFile({ server_secret: secret, clients });
+    return true;
+  } catch {
+    // persistence is best-effort; in-memory registration still applies
+    return false;
+  }
+}
+
+/**
+ * Rotate the JWT signing key and drop all DCR-registered clients.
+ * Called by generateAndSaveConfig() so re-running `--config` revokes
+ * previously issued tokens and registrations. Never throws.
+ */
+export function resetOAuthState(): void {
+  try {
+    saveOAuthStateFile({ server_secret: randomBytes(32).toString("base64"), clients: [] });
+  } catch {
+    // best-effort; callers must not fail because of rotation
+  }
 }

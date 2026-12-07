@@ -26,8 +26,12 @@ export interface ExecuteResult {
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
 
+/** Hard safety ceiling: past this much total child output, kill promptly. */
+const HARD_CEILING_BYTES = 1024 * 1024;
+
 const SAFE_ENV_ALLOW = ["PATH", "HOME", "LANG", "TERM"] as const;
 
+/** Minimal env passthrough for the non-bwrap fallback only. */
 function minimalEnv(): Record<string, string> {
   const out: Record<string, string> = {};
   for (const k of SAFE_ENV_ALLOW) {
@@ -36,6 +40,23 @@ function minimalEnv(): Record<string, string> {
   }
   if (!out["PATH"]) out["PATH"] = "/usr/bin:/bin";
   return out;
+}
+
+const LANG_PATTERN = /^[A-Za-z0-9_@.+-]{1,64}$/;
+
+/**
+ * Fixed sandbox environment injected via bwrap --setenv (after --clearenv).
+ * Never forwards host HOME/PATH. LANG is taken from the host only when it
+ * looks like a real locale string, otherwise C.UTF-8.
+ */
+export function sandboxEnv(): Record<string, string> {
+  const lang = process.env["LANG"];
+  return {
+    HOME: "/tmp",
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    LANG: lang !== undefined && LANG_PATTERN.test(lang) ? lang : "C.UTF-8",
+    TERM: "xterm-256color",
+  };
 }
 
 let cachedBwrap: boolean | undefined;
@@ -81,21 +102,28 @@ export function assertSandboxAllowed(opts: SandboxOptions): void {
   }
 }
 
-function buildBwrapArgs(rootRealPath: string, writable: boolean): string[] {
-  const args: string[] = [
-    "--proc",
-    "/proc",
-    "--dev",
-    "/dev",
-    "--tmpfs",
-    "/tmp",
-    "--ro-bind",
-    "/usr",
-    "/usr",
-    "--ro-bind",
-    "/bin",
-    "/bin",
-  ];
+export function buildBwrapArgs(
+  rootRealPath: string,
+  writable: boolean,
+  chdir: string,
+  allowNet: boolean,
+): string[] {
+  const args: string[] = ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
+  // Network isolation by default: sandboxed commands get an empty network
+  // namespace. Only omit when the operator explicitly passed --allow-net.
+  if (!allowNet) args.push("--unshare-net");
+  // Clean environment: never forward the host's HOME or full PATH (they
+  // leak the host username and unmounted tool paths like fnm/sdkman/cargo).
+  // A fixed minimal set is injected instead.
+  args.push("--clearenv");
+  const env = sandboxEnv();
+  for (const [k, v] of Object.entries(env)) args.push("--setenv", k, v);
+  // When the jail IS the filesystem root, the root bind below already covers
+  // /usr, /bin, /lib, etc. Adding separate read-only binds first would be
+  // redundant and conflicting, so skip them in that case.
+  if (rootRealPath !== "/") {
+    args.push("--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin");
+  }
   // lib dirs may differ; bind read-only if present (bwrap fails if missing, so check)
   // Caller filters by existence.
   if (writable) {
@@ -103,7 +131,9 @@ function buildBwrapArgs(rootRealPath: string, writable: boolean): string[] {
   } else {
     args.push("--ro-bind", rootRealPath, rootRealPath);
   }
-  args.push("--chdir", rootRealPath, "--unshare-pid", "--die-with-parent", "--new-session");
+  // --chdir follows the tool's jailed cwd (which always resolves inside root),
+  // not the root itself, so `cwd` actually works inside the sandbox.
+  args.push("--chdir", chdir, "--unshare-pid", "--die-with-parent", "--new-session");
   return args;
 }
 
@@ -121,7 +151,7 @@ function existingBind(pathname: string): boolean {
 export async function executeSandboxed(
   rootRealPath: string,
   input: ExecuteInput,
-  opts: { writable: boolean; allowUnsafeShell: boolean },
+  opts: { writable: boolean; allowUnsafeShell: boolean; allowNet: boolean },
 ): Promise<ExecuteResult> {
   const parsed = ExecuteInputSchema.parse(input);
 
@@ -135,15 +165,15 @@ export async function executeSandboxed(
     throw new Error("Sandbox unavailable: bwrap missing and --allow-unsafe-shell not set");
   }
 
-  const env = minimalEnv();
+  // bwrap gets a fully scrubbed environment via --clearenv/--setenv, so the
+  // outer spawn env stays empty. The unsafe fallback keeps the old minimal
+  // host-env passthrough (and warns loudly in assertSandboxAllowed).
+  const env = hasBwrap ? {} : minimalEnv();
   const timeoutMs = Math.min(parsed.timeout_ms, 120000);
 
   let cmd: string[];
   if (hasBwrap) {
-    const bwrapArgs = buildBwrapArgs(rootRealPath, opts.writable).filter((a) => {
-      // filter nonexistent ro-bind sources: check pairs
-      return true;
-    });
+    const bwrapArgs = buildBwrapArgs(rootRealPath, opts.writable, cwdReal, opts.allowNet);
     // Remove binds whose source does not exist to avoid bwrap hard failure.
     const filtered: string[] = [];
     for (let i = 0; i < bwrapArgs.length; i++) {
@@ -163,9 +193,11 @@ export async function executeSandboxed(
         filtered.push(a);
       }
     }
-    // Optional extra ro-binds if present
-    for (const extra of ["/lib", "/lib64", "/etc/alternatives"]) {
-      if (existingBind(extra)) filtered.push("--ro-bind", extra, extra);
+    // Optional extra ro-binds if present (redundant when jail is /).
+    if (rootRealPath !== "/") {
+      for (const extra of ["/lib", "/lib64", "/etc/alternatives"]) {
+        if (existingBind(extra)) filtered.push("--ro-bind", extra, extra);
+      }
     }
     cmd = ["bwrap", ...filtered, "--", "sh", "-c", parsed.command];
   } else {
@@ -201,30 +233,58 @@ async function runWithLimits(
     }
   }, timeoutMs);
 
+  // Shared accounting across stdout+stderr: a TRUE combined cap (retained
+  // output never exceeds MAX_OUTPUT_BYTES) plus a hard safety ceiling. Past
+  // the ceiling the child is killed promptly instead of draining gigabytes
+  // until the command timeout fires.
+  const shared = { observed: 0, retained: 0, killed: false };
+  const killChild = (): void => {
+    if (!shared.killed) {
+      shared.killed = true;
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const readCapped = async (r: ReadableStream<Uint8Array> | number | null): Promise<{ text: string; hitCap: boolean }> => {
     if (r === null || typeof r === "number") return { text: "", hitCap: false };
     const reader = (r as ReadableStream<Uint8Array>).getReader();
     const chunks: Uint8Array[] = [];
-    let total = 0;
     let hitCap = false;
     for (;;) {
+      // Stop draining as soon as the hard ceiling is breached: the child is
+      // already dead (or dying) and the pipes will EOF on their own.
+      if (shared.observed > HARD_CEILING_BYTES) {
+        killChild();
+        hitCap = true;
+        break;
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (value) {
-        const remaining = MAX_OUTPUT_BYTES - total;
+        shared.observed += value.length;
+        if (shared.observed > HARD_CEILING_BYTES) {
+          killChild();
+          hitCap = true;
+          continue;
+        }
+        const remaining = MAX_OUTPUT_BYTES - shared.retained;
         if (remaining <= 0) {
           hitCap = true;
           continue;
         }
         if (value.length > remaining) {
           chunks.push(value.slice(0, remaining));
-          total += remaining;
+          shared.retained += remaining;
           hitCap = true;
         } else {
           chunks.push(value);
-          total += value.length;
+          shared.retained += value.length;
         }
-        if (total >= MAX_OUTPUT_BYTES) hitCap = true;
+        if (shared.retained >= MAX_OUTPUT_BYTES) hitCap = true;
       }
     }
     reader.releaseLock();
@@ -239,9 +299,13 @@ async function runWithLimits(
   ]);
   clearTimeout(timer);
 
-  // Combined cap: if stdout+stderr exceed, we already capped per-stream; mark truncated if either hit cap or timed out implies truncation.
-  const truncated = out.hitCap || err.hitCap || timedOut;
+  // Combined cap: retained stdout+stderr never exceeds MAX_OUTPUT_BYTES.
+  // `truncated` is set on cap hit, hard-ceiling kill, or timeout.
+  const truncated = out.hitCap || err.hitCap || timedOut || shared.killed;
   let stderrText = err.text;
+  if (shared.killed && !timedOut) {
+    stderrText = (stderrText ? stderrText + "\n" : "") + "[output exceeded 1 MiB, process killed]";
+  }
   if (timedOut) {
     stderrText = (stderrText ? stderrText + "\n" : "") + `[timeout after ${timeoutMs}ms, killed]`;
   }

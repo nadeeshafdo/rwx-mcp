@@ -1,7 +1,9 @@
 import { Hono } from "hono";
+import type { Context, Next } from "hono";
 import { z } from "zod";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { StoredConfig } from "../cli/config.ts";
+import { MAX_DCR_CLIENTS, loadPersistedClients, upsertPersistedClient } from "../cli/config.ts";
 
 export const AllowedScopes = ["read", "write", "execute"] as const;
 export type AllowedScope = (typeof AllowedScopes)[number];
@@ -33,7 +35,13 @@ const RegisterSchema = z.object({
   redirect_uris: z.array(z.string().min(1)).min(1).max(20),
   client_name: z.string().max(200).optional(),
   scope: z.string().optional(),
+  grant_types: z.array(z.string().min(1)).max(10).optional(),
+  token_endpoint_auth_method: z.enum(["client_secret_post", "client_secret_basic", "none"]).optional(),
 });
+
+const DCR_GRANT_TYPES = ["authorization_code"] as const;
+
+const SUPPORTED_GRANT_TYPES = ["authorization_code", "client_credentials"] as const;
 
 interface AuthCodeEntry {
   clientId: string;
@@ -47,7 +55,12 @@ interface AuthCodeEntry {
 interface ClientEntry {
   clientSecretHash: string | null; // null = public client
   redirectUris: string[];
+  authMethod?: "client_secret_post" | "client_secret_basic" | "none";
+  persisted?: boolean;
 }
+
+/** Cap auth-code entries per server instance (memory bound). */
+const MAX_AUTH_CODES = 1000;
 
 function base64url(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input) : input;
@@ -79,19 +92,72 @@ function filterScopes(requested: string[] | undefined, allowed: string[]): strin
   return requested.filter((s) => allowed.includes(s));
 }
 
+export interface AuthResult {
+  /** Granted scopes (JWT) or full server capabilities (static bearer). */
+  scopes: string[];
+  /** True for the static fallback bearer: unrestricted within server caps. */
+  full: boolean;
+  /** JWT subject client id, or null for the static bearer. */
+  clientId: string | null;
+}
+
+declare module "hono" {
+  interface ContextVariableMap {
+    rwxAuth: AuthResult;
+  }
+}
+
 export function createOAuthState(opts: OAuthOptions): {
   router: Hono;
   verifyAccessToken: (token: string) => Promise<{ clientId: string; scopes: string[] } | null>;
   verifyStaticBearer: (token: string) => Promise<boolean>;
-  authMiddleware: (c: { req: { header: (n: string) => string | undefined }; json: (o: unknown, s?: number) => Response; header: (n: string, v: string) => void }, next: () => Promise<void>) => Promise<Response | void>;
+  authenticateRequest: (req: Request) => Promise<AuthResult | null>;
+  authMiddleware: (c: Context, next: Next) => Promise<Response | void>;
 } {
   const codes = new Map<string, AuthCodeEntry>();
+  /** Cap auth codes at 1_000: prune expired/used on insert, evict oldest. */
+  const pruneCodes = (): void => {
+    const now = Date.now();
+    for (const [k, v] of codes) {
+      if (v.used || v.expiresAt < now) codes.delete(k);
+    }
+    while (codes.size >= MAX_AUTH_CODES) {
+      const oldest = codes.keys().next();
+      if (oldest.done) break;
+      codes.delete(oldest.value);
+    }
+  };
   const clients = new Map<string, ClientEntry>();
   if (opts.config) {
     clients.set(opts.config.client_id, {
       clientSecretHash: opts.config.client_secret_hash,
       redirectUris: [],
+      authMethod: "client_secret_post",
     });
+  }
+  // Restore DCR-registered clients so restarts keep them working.
+  // Bounded: never load more than the cap, and never shadow the owner.
+  try {
+    let loaded = 0;
+    for (const pc of loadPersistedClients()) {
+      if (loaded >= MAX_DCR_CLIENTS) break;
+      if (pc.client_id === opts.config?.client_id) continue;
+      if (!clients.has(pc.client_id)) {
+        clients.set(pc.client_id, {
+          clientSecretHash: pc.client_secret_hash,
+          redirectUris: pc.redirect_uris,
+          authMethod:
+            pc.token_endpoint_auth_method === "none" ||
+            pc.token_endpoint_auth_method === "client_secret_basic"
+              ? pc.token_endpoint_auth_method
+              : "client_secret_post",
+          persisted: true,
+        });
+        loaded++;
+      }
+    }
+  } catch {
+    // persistence is best-effort; in-memory registration still applies
   }
 
   const capScopes = capabilityScopes(opts.capabilities);
@@ -155,15 +221,21 @@ export function createOAuthState(opts: OAuthOptions): {
 
   const router = new Hono();
 
-  // Discovery: protected resource metadata (RFC 9728)
-  router.get("/.well-known/oauth-protected-resource", (c) => {
-    return c.json({
-      resource: `${opts.publicUrl}/mcp`,
-      authorization_servers: [opts.publicUrl],
-      scopes_supported: capScopes,
-      bearer_methods_supported: ["header"],
-    });
-  });
+  // Discovery: protected resource metadata (RFC 9728).
+  // Served on the bare well-known path AND on suffixed/wildcard variants
+  // because RFC 9728 path-insertion lets clients query
+  // `/.well-known/oauth-protected-resource` + resource path (e.g. `/mcp`).
+  const protectedResourceMetadata = {
+    resource: `${opts.publicUrl}/mcp`,
+    authorization_servers: [opts.publicUrl],
+    scopes_supported: capScopes,
+    bearer_methods_supported: ["header"],
+  };
+  const protectedResourceHandler = (c: { json: (o: unknown) => Response }): Response =>
+    c.json(protectedResourceMetadata);
+  router.get("/.well-known/oauth-protected-resource", protectedResourceHandler);
+  router.get("/.well-known/oauth-protected-resource/mcp", protectedResourceHandler);
+  router.get("/.well-known/oauth-protected-resource/*", protectedResourceHandler);
 
   // Discovery: authorization server metadata (RFC 8414)
   router.get("/.well-known/oauth-authorization-server", (c) => {
@@ -197,7 +269,7 @@ export function createOAuthState(opts: OAuthOptions): {
 </head><body><h1>Authorize rwx-mcp</h1>
 <p>Client <code>${escapeHtml(clientId)}</code> requests access with scopes <code>${escapeHtml(scope)}</code>.</p>
 <p>Server capabilities: <code>${escapeHtml(capScopes.join(" ") || "(none)")}</code>. Redirect: <code>${escapeHtml(redirectUri)}</code></p>
-<p>To prevent unauthorized remote consent, enter the server <code>client_secret</code>. It is verified locally and never leaves this server except as approval.</p>
+<p><strong>Server owner approval required.</strong> Enter the server owner's <code>client_secret</code> (printed once by <code>rwx-mcp --config</code>). It is verified locally against the stored hash and never leaves this server. No other secret is accepted here.</p>
 ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
@@ -205,7 +277,7 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
 <input type="hidden" name="scope" value="${escapeHtml(scope)}">
 <input type="hidden" name="state" value="${escapeHtml(state ?? "")}">
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge ?? "")}">
-<label>client_secret (required)<input type="password" name="client_secret" autocomplete="off"></label>
+<label>Server owner client_secret (required)<input type="password" name="client_secret" autocomplete="off"></label>
 <button type="submit">Approve</button></form></body></html>`;
   }
 
@@ -223,14 +295,23 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
     if (method !== undefined && method !== "S256") {
       return c.text("code_challenge_method must be S256", 400);
     }
+    const known = clients.get(clientId);
+    // For registered (persisted) clients, the redirect URI must match
+    // registration exactly (prevents open-redirect misuse and broken
+    // browser handoffs). Ephemeral unknown clients keep lenient mapping.
+    if (
+      known &&
+      known.persisted === true &&
+      known.redirectUris.length > 0 &&
+      !known.redirectUris.includes(redirectUri)
+    ) {
+      return c.text("Unregistered redirect_uri for this client", 400);
+    }
     // Ensure client entry exists (map unknown web clients cleanly for handshake)
-    if (!clients.has(clientId)) {
+    if (!known) {
       clients.set(clientId, { clientSecretHash: null, redirectUris: [redirectUri] });
-    } else {
-      const entry = clients.get(clientId);
-      if (entry && !entry.redirectUris.includes(redirectUri)) {
-        entry.redirectUris.push(redirectUri);
-      }
+    } else if (known.persisted !== true && !known.redirectUris.includes(redirectUri)) {
+      known.redirectUris.push(redirectUri);
     }
     c.header("Content-Type", "text/html; charset=utf-8");
     return c.html(approvalPage({ clientId, redirectUri, scope, state, codeChallenge }));
@@ -249,48 +330,45 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
     const scope = get("scope") || capScopes.join(" ");
     const state = get("state");
     const codeChallenge = get("code_challenge");
-    const clientSecret = get("client_secret");
+    const ownerSecret = get("client_secret");
     if (!clientId || !redirectUri) return c.text("Missing client_id or redirect_uri", 400);
     if (!codeChallenge) return c.text("PKCE code_challenge (S256) is required", 400);
-    if (!clientSecret) {
+    // Resource-owner consent gate: EVERY approval — pre-configured client,
+    // confidential DCR client, or public ("none") DCR client — must present
+    // the server owner's master secret from `rwx-mcp --config`. DCR client
+    // secrets are never accepted here and public clients are never
+    // auto-approved. Fail closed when the server is not configured yet.
+    if (!opts.config?.client_secret_hash) {
+      return c.text("Server not configured: run rwx-mcp --config first", 503);
+    }
+    const deny = (message: string): Response => {
       c.header("Content-Type", "text/html; charset=utf-8");
       return c.html(
-        approvalPage({ clientId, redirectUri, scope, state, codeChallenge, error: "client_secret is required" }),
+        approvalPage({ clientId, redirectUri, scope, state, codeChallenge, error: message }),
         401,
       );
+    };
+    if (!ownerSecret) {
+      return deny("Server owner client_secret is required");
     }
-    // Verify against configured secret (constant-time via argon2 verify)
-    if (!opts.config || clientId !== opts.config.client_id) {
-      // For dynamically registered clients: allow only if they have a secret set
-      const entry = clients.get(clientId);
-      if (!entry?.clientSecretHash) {
-        c.header("Content-Type", "text/html; charset=utf-8");
-        return c.html(
-          approvalPage({ clientId, redirectUri, scope, state, codeChallenge, error: "Unknown client" }),
-          401,
-        );
-      }
-      const ok = await Bun.password.verify(clientSecret, entry.clientSecretHash).catch(() => false);
-      if (!ok) {
-        c.header("Content-Type", "text/html; charset=utf-8");
-        return c.html(
-          approvalPage({ clientId, redirectUri, scope, state, codeChallenge, error: "Invalid client_secret" }),
-          401,
-        );
-      }
-    } else {
-      const ok = await Bun.password.verify(clientSecret, opts.config.client_secret_hash).catch(() => false);
-      if (!ok) {
-        c.header("Content-Type", "text/html; charset=utf-8");
-        return c.html(
-          approvalPage({ clientId, redirectUri, scope, state, codeChallenge, error: "Invalid client_secret" }),
-          401,
-        );
-      }
+    const ownerOk = await Bun.password.verify(ownerSecret, opts.config.client_secret_hash).catch(() => false);
+    if (!ownerOk) {
+      return deny("Invalid server owner client_secret");
     }
     const requested = scope.split(/[\s,]+/).filter(Boolean);
     const granted = filterScopes(requested, capScopes);
+    // Never issue a code to an unregistered redirect URI for known clients.
+    const issuer = clients.get(clientId);
+    if (
+      issuer &&
+      issuer.persisted === true &&
+      issuer.redirectUris.length > 0 &&
+      !issuer.redirectUris.includes(redirectUri)
+    ) {
+      return c.text("Unregistered redirect_uri for this client", 400);
+    }
     const code = base64url(randomBytes(32));
+    pruneCodes();
     codes.set(code, {
       clientId,
       redirectUri,
@@ -306,6 +384,34 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
   });
 
   router.post("/oauth/token", async (c) => {
+    // client_secret_basic (RFC 6749 §2.3.1): HTTP Basic credentials apply to
+    // every content type. The userid/password are application/x-www-form-
+    // urlencoded, so decodeURIComponent each half after base64 decoding.
+    let basicId: string | undefined;
+    let basicSecret: string | undefined;
+    const basicHeader = c.req.header("authorization") ?? "";
+    if (/^Basic\s+/i.test(basicHeader)) {
+      try {
+        const decoded = Buffer.from(basicHeader.replace(/^Basic\s+/i, "").trim(), "base64").toString("utf8");
+        const idx = decoded.indexOf(":");
+        if (idx >= 0) {
+          const rawId = decoded.slice(0, idx);
+          const rawSecret = decoded.slice(idx + 1);
+          try {
+            basicId = decodeURIComponent(rawId);
+          } catch {
+            basicId = rawId;
+          }
+          try {
+            basicSecret = decodeURIComponent(rawSecret);
+          } catch {
+            basicSecret = rawSecret;
+          }
+        }
+      } catch {
+        // malformed Basic header: fall through to body credentials
+      }
+    }
     let data: Record<string, string> = {};
     const ct = c.req.header("content-type") ?? "";
     try {
@@ -316,37 +422,41 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
         for (const [k, v] of Object.entries(form)) {
           if (typeof v === "string") data[k] = v;
         }
-        // Also support HTTP Basic auth for client_secret_basic
-        const auth = c.req.header("authorization") ?? "";
-        if (auth.toLowerCase().startsWith("basic ")) {
-          try {
-            const decoded = Buffer.from(auth.slice(6).trim(), "base64").toString("utf8");
-            const idx = decoded.indexOf(":");
-            if (idx >= 0) {
-              if (!data["client_id"]) data["client_id"] = decoded.slice(0, idx);
-              if (!data["client_secret"]) data["client_secret"] = decoded.slice(idx + 1);
-            }
-          } catch {
-            // ignore
-          }
-        }
       }
     } catch {
       return c.json({ error: "invalid_request" }, 400);
     }
-    const parsed = TokenRequestSchema.safeParse(data);
+    // Merge Basic credentials (client_secret_basic) with body credentials
+    // (client_secret_post). A conflicting client_id between the two is
+    // rejected per RFC 6749 §2.3.1.
+    const bodyId = data["client_id"];
+    const bodySecret = data["client_secret"];
+    if (basicId !== undefined && bodyId !== undefined && bodyId !== basicId) {
+      return c.json({ error: "invalid_client" }, 401);
+    }
+    const merged: Record<string, string> = { ...data };
+    if (merged["client_id"] === undefined && basicId !== undefined) merged["client_id"] = basicId;
+    if (merged["client_secret"] === undefined && basicSecret !== undefined) merged["client_secret"] = basicSecret;
+    void bodySecret;
+    const parsed = TokenRequestSchema.safeParse(merged);
     if (!parsed.success) {
       // Distinguish unsupported grant for refresh_token path
-      if ((data as Record<string, string>)["grant_type"] === "refresh_token") {
+      if (merged["grant_type"] === "refresh_token") {
         return c.json({ error: "unsupported_grant_type" }, 400);
       }
       return c.json({ error: "invalid_request", error_description: "Invalid token request" }, 400);
     }
     const req = parsed.data;
     if (req.grant_type === "client_credentials") {
-      const stored = clients.get(req.client_id);
-      if (!stored?.clientSecretHash) return c.json({ error: "invalid_client" }, 401);
-      const ok = await Bun.password.verify(req.client_secret, stored.clientSecretHash).catch(() => false);
+      // P0: DCR-registered clients MUST NEVER use client_credentials — that
+      // grant mints tokens from the client's own secret with no owner
+      // consent, which is unauthenticated RCE-as-a-service for -x servers.
+      // Only the pre-configured owner client may use it, and only against
+      // the owner hash. Fail closed when unconfigured.
+      if (!opts.config?.client_secret_hash || req.client_id !== opts.config.client_id) {
+        return c.json({ error: "invalid_client" }, 401);
+      }
+      const ok = await Bun.password.verify(req.client_secret, opts.config.client_secret_hash).catch(() => false);
       if (!ok) return c.json({ error: "invalid_client" }, 401);
       const requested = req.scope ? req.scope.split(/[\s,]+/).filter(Boolean) : capScopes;
       // Validate scopes non-empty subset
@@ -374,13 +484,18 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
       if (a.length !== b.length || !timingSafeEqual(a, b)) {
         return c.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
       }
-      // If confidential client, verify secret
+      // Client authentication: confidential clients (a stored hash with an
+      // auth method other than "none") MUST present a valid client_secret
+      // (via client_secret_basic or client_secret_post). Public DCR clients
+      // (authMethod "none", null hash) exchange with PKCE (S256) alone.
       const stored = clients.get(req.client_id);
-      if (stored?.clientSecretHash && req.client_secret) {
-        const ok = await Bun.password.verify(req.client_secret, stored.clientSecretHash).catch(() => false);
+      const storedHash = stored?.clientSecretHash ?? null;
+      if (storedHash !== null && stored?.authMethod !== "none") {
+        if (!req.client_secret) {
+          return c.json({ error: "invalid_client" }, 401);
+        }
+        const ok = await Bun.password.verify(req.client_secret, storedHash).catch(() => false);
         if (!ok) return c.json({ error: "invalid_client" }, 401);
-      } else if (stored?.clientSecretHash && opts.config && req.client_id === opts.config.client_id) {
-        // confidential client must present secret? Allow public PKCE-only for compat: skip strict require
       }
       entry.used = true;
       codes.delete(req.code);
@@ -416,51 +531,88 @@ ${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
         return c.json({ error: "invalid_redirect_uri" }, 400);
       }
     }
-    const newId = base64url(randomBytes(24));
-    const newSecret = base64url(randomBytes(48));
-    const hash = await Bun.password.hash(newSecret, { algorithm: "argon2id" });
-    clients.set(newId, { clientSecretHash: hash, redirectUris: parsed.data.redirect_uris });
+    const requestedGrants = parsed.data.grant_types ?? [...DCR_GRANT_TYPES];
+    // P0: DCR clients may only use the authorization-code grant. Allowing
+    // client_credentials here would let any remote client mint tokens from
+    // its own secret with no owner consent (auth bypass / RCE on -x).
+    if (requestedGrants.length === 0 || requestedGrants.some((g) => !(DCR_GRANT_TYPES as readonly string[]).includes(g))) {
+      return c.json({ error: "invalid_client_metadata", error_description: "DCR grant_types must be [\"authorization_code\"]" }, 400);
+    }
+    const authMethod = parsed.data.token_endpoint_auth_method ?? "client_secret_post";
+    const isPublic = authMethod === "none";
+    // Cap DCR registrations (memory/disk bound). The owner client is never
+    // counted and can never be overwritten by a random colliding id.
+    let dcrCount = 0;
+    for (const id of clients.keys()) {
+      if (id !== opts.config?.client_id) dcrCount++;
+    }
+    if (dcrCount >= MAX_DCR_CLIENTS) {
+      return c.json({ error: "too_many_clients" }, 429);
+    }
+    let newId = base64url(randomBytes(24));
+    let guard = 0;
+    while (clients.has(newId) && guard++ < 5) newId = base64url(randomBytes(24));
+    if (clients.has(newId)) return c.json({ error: "server_error" }, 500);
+    let newSecret: string | null = null;
+    let hash: string | null = null;
+    if (!isPublic) {
+      newSecret = base64url(randomBytes(48));
+      hash = await Bun.password.hash(newSecret, { algorithm: "argon2id" });
+    }
+    const redirectUris = parsed.data.redirect_uris;
+    clients.set(newId, { clientSecretHash: hash, redirectUris, authMethod, persisted: true });
+    // Persist so restarts keep the registration (mode 0o600, hashes only).
+    upsertPersistedClient({
+      client_id: newId,
+      client_secret_hash: hash,
+      redirect_uris: redirectUris,
+      token_endpoint_auth_method: authMethod,
+    });
     return c.json(
       {
         client_id: newId,
-        client_secret: newSecret,
-        redirect_uris: parsed.data.redirect_uris,
-        grant_types: ["authorization_code", "client_credentials"],
-        token_endpoint_auth_method: "client_secret_post",
+        ...(newSecret !== null ? { client_secret: newSecret } : {}),
+        redirect_uris: redirectUris,
+        ...(parsed.data.client_name !== undefined ? { client_name: parsed.data.client_name } : {}),
+        grant_types: requestedGrants,
+        token_endpoint_auth_method: authMethod,
       },
       201,
     );
   });
 
-  async function authMiddleware(
-    c: {
-      req: { header: (n: string) => string | undefined };
-      json: (o: unknown, s?: number) => Response;
-      header: (n: string, v: string) => void;
-    },
-    next: () => Promise<void>,
-  ): Promise<Response | void> {
-    const auth = c.req.header("authorization") ?? "";
-    const m = auth.match(/^Bearer\s+(.+)$/i);
-    if (!m) {
+  /** Verify a raw request's Bearer credential (OAuth JWT or static fallback). */
+  async function authenticateRequest(req: Request): Promise<AuthResult | null> {
+    return authenticateHeader(req.headers.get("authorization"));
+  }
+
+  /** Verify an Authorization header value (shared by Request and Hono-context paths). */
+  async function authenticateHeader(value: string | null | undefined): Promise<AuthResult | null> {
+    const m = (value ?? "").match(/^Bearer\s+(.+)$/i);
+    if (!m) return null;
+    const token = (m[1] as string).trim();
+    const jwt = await verifyAccessToken(token);
+    if (jwt) return { scopes: jwt.scopes, full: false, clientId: jwt.clientId };
+    if (await verifyStaticBearer(token)) return { scopes: [...capScopes], full: true, clientId: null };
+    return null;
+  }
+
+  async function authMiddleware(c: Context, next: Next): Promise<Response | void> {
+    // Prefer the raw Request headers; fall back to Hono's accessor so the
+    // middleware also works with minimal test doubles.
+    const raw = (c.req as unknown as { raw?: Request }).raw;
+    const header = raw ? raw.headers.get("authorization") : c.req.header("authorization");
+    const result = await authenticateHeader(header);
+    if (!result) {
       c.header("WWW-Authenticate", wwwAuthenticate);
       return c.json({ error: "unauthorized" }, 401);
     }
-    const token = (m[1] as string).trim();
-    const jwt = await verifyAccessToken(token);
-    if (jwt) {
-      await next();
-      return;
-    }
-    if (await verifyStaticBearer(token)) {
-      await next();
-      return;
-    }
-    c.header("WWW-Authenticate", wwwAuthenticate);
-    return c.json({ error: "unauthorized" }, 401);
+    // Stash granted scopes for downstream per-session tool gating.
+    c.set("rwxAuth", result);
+    await next();
   }
 
-  return { router, verifyAccessToken, verifyStaticBearer, authMiddleware };
+  return { router, verifyAccessToken, verifyStaticBearer, authenticateRequest, authMiddleware };
 }
 
 export function wwwAuthenticateHeader(publicUrl: string): string {

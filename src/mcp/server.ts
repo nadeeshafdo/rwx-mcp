@@ -1,5 +1,4 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import {
   handleListDirectory,
@@ -21,6 +20,7 @@ export interface McpFactoryOptions {
   write: boolean;
   execute: boolean;
   allowUnsafeShell: boolean;
+  allowNet: boolean;
 }
 
 export function createMcpServer(opts: McpFactoryOptions): McpServer {
@@ -29,6 +29,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
     rootRealPath: opts.rootRealPath,
     writableRoot: opts.write,
     allowUnsafeShell: opts.allowUnsafeShell,
+    allowNet: opts.allowNet,
   };
 
   if (opts.read) {
@@ -150,48 +151,9 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
   return server;
 }
 
-export interface SessionEntry {
-  transport: WebStandardStreamableHTTPServerTransport;
-  server: McpServer;
-}
-
-/** Session map for Streamable HTTP stateful mode. */
-export function createSessionStore(factory: (sessionId?: string) => Promise<SessionEntry>) {
-  const sessions = new Map<string, SessionEntry>();
-  return {
-    sessions,
-    async handle(req: Request): Promise<Response> {
-      const sessionId = req.headers.get("mcp-session-id") ?? req.headers.get("Mcp-Session-Id");
-      if (req.method === "DELETE") {
-        if (!sessionId) return new Response("Missing session", { status: 400 });
-        const entry = sessions.get(sessionId);
-        if (!entry) return new Response("Unknown session", { status: 404 });
-        try {
-          const res = await entry.transport.handleRequest(req);
-          sessions.delete(sessionId);
-          return res;
-        } catch {
-          sessions.delete(sessionId);
-          return new Response("Session closed", { status: 200 });
-        }
-      }
-      if (sessionId) {
-        const entry = sessions.get(sessionId);
-        if (!entry) {
-          return new Response(JSON.stringify({ error: "Unknown session" }), {
-            status: 404,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return entry.transport.handleRequest(req);
-      }
-      // No session id: must be initialize; create new transport+server
-      const entry = await factory(undefined);
-      // Capture session id after first request via onsessioninitialized
-      const res = await entry.transport.handleRequest(req);
-      const sid = entry.transport.sessionId;
-      if (sid) sessions.set(sid, entry);
-      return res;
-    },
-  };
+/** Effective capability set for one stateless request (server caps ∩ token scopes). */
+export interface SessionCaps {
+  read: boolean;
+  write: boolean;
+  execute: boolean;
 }

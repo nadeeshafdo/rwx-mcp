@@ -1,14 +1,15 @@
 import { z } from "zod";
 import path from "node:path";
-import { readdir, readFile, writeFile, mkdir, rm, rename, stat, realpath } from "node:fs/promises";
+import { readdir, readFile, writeFile, mkdir, rm, rename, stat, realpath, lstat } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { resolveJailedPath } from "../security/jail.ts";
+import { resolveJailedPath, resolveJailedLeafNoFollow } from "../security/jail.ts";
 import { executeSandboxed } from "../security/sandbox.ts";
 
 export interface ToolContext {
   rootRealPath: string;
   writableRoot: boolean;
   allowUnsafeShell: boolean;
+  allowNet: boolean;
 }
 
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -120,15 +121,18 @@ async function listDirRecursive(
   patterns: string[],
   out: string[],
   baseRel: string,
+  respectGitignore: boolean,
 ): Promise<void> {
   if (depth > maxDepth) return;
   const entries = await readdir(dirReal, { withFileTypes: true });
   for (const e of entries) {
     const rel = baseRel === "" ? e.name : `${baseRel}/${e.name}`;
-    if (ignoredBy(rel, patterns) || ignoredBy(e.name, patterns)) continue;
+    // When the caller explicitly opts out of gitignore handling, nothing is
+    // filtered — not even .git / node_modules.
+    if (respectGitignore && (ignoredBy(rel, patterns) || ignoredBy(e.name, patterns))) continue;
     out.push(rel + (e.isDirectory() ? "/" : ""));
     if (e.isDirectory() && depth < maxDepth) {
-      await listDirRecursive(path.join(dirReal, e.name), rootRealPath, depth + 1, maxDepth, patterns, out, rel);
+      await listDirRecursive(path.join(dirReal, e.name), rootRealPath, depth + 1, maxDepth, patterns, out, rel, respectGitignore);
     }
   }
 }
@@ -147,17 +151,18 @@ export async function handleListDirectory(ctx: ToolContext, input: unknown) {
     const dirReal = await resolveJailedPath(ctx.rootRealPath, parsed.path, "read");
     const st = await stat(dirReal);
     if (!st.isDirectory()) return toolErr("Not a directory");
-    const patterns = parsed.respect_gitignore ? await loadGitignore(ctx.rootRealPath) : [];
+    const respect = parsed.respect_gitignore ?? true;
+    const patterns = respect ? await loadGitignore(ctx.rootRealPath) : [];
     if (!parsed.recursive) {
       const entries = await readdir(dirReal, { withFileTypes: true });
       const names = entries
-        .filter((e) => !ignoredBy(e.name, parsed.respect_gitignore ? patterns : []))
+        .filter((e) => !respect || !ignoredBy(e.name, patterns))
         .map((e) => e.name + (e.isDirectory() ? "/" : ""))
         .sort();
       return toolOk(JSON.stringify({ path: parsed.path, entries: names }, null, 2));
     }
     const out: string[] = [];
-    await listDirRecursive(dirReal, ctx.rootRealPath, 1, parsed.max_depth ?? 3, patterns, out, "");
+    await listDirRecursive(dirReal, ctx.rootRealPath, 1, parsed.max_depth ?? 3, patterns, out, "", respect);
     out.sort();
     return toolOk(JSON.stringify({ path: parsed.path, entries: out }, null, 2));
   } catch (e) {
@@ -350,11 +355,12 @@ export async function handleCreateDirectory(ctx: ToolContext, input: unknown) {
 export async function handleDeletePath(ctx: ToolContext, input: unknown) {
   const parsed = DeletePathSchema.parse(input);
   try {
-    const real = await resolveJailedPath(ctx.rootRealPath, parsed.path, "write");
+    // Resolve the parent but NOT the leaf: deleting an interior symlink must
+    // remove only the link itself, never its target.
+    const leafPath = await resolveJailedLeafNoFollow(ctx.rootRealPath, parsed.path);
     const rootReal = await realpath(ctx.rootRealPath);
-    const targetReal = await realpath(real).catch(() => real);
-    if (targetReal === rootReal) return toolErr("Refusing to delete the root jail itself");
-    await rm(real, { recursive: true, force: false });
+    if (leafPath === rootReal) return toolErr("Refusing to delete the root jail itself");
+    await rm(leafPath, { recursive: true, force: false });
     return toolOk(JSON.stringify({ ok: true, path: parsed.path }, null, 2));
   } catch (e) {
     return toolErr(e instanceof Error ? e.message : "Access denied");
@@ -364,9 +370,20 @@ export async function handleDeletePath(ctx: ToolContext, input: unknown) {
 export async function handleMovePath(ctx: ToolContext, input: unknown) {
   const parsed = MovePathSchema.parse(input);
   try {
-    const srcReal = await resolveJailedPath(ctx.rootRealPath, parsed.src, "write");
+    // Resolve src without following a symlink leaf (a link is moved as a
+    // link); dest stays strictly jailed via the write-mode resolver.
+    const srcLeaf = await resolveJailedLeafNoFollow(ctx.rootRealPath, parsed.src);
     const destReal = await resolveJailedPath(ctx.rootRealPath, parsed.dest, "write");
-    await rename(srcReal, destReal);
+    const rootReal = await realpath(ctx.rootRealPath);
+    if (srcLeaf === rootReal) return toolErr("Refusing to move the root jail itself");
+    if (destReal === rootReal) return toolErr("Refusing to move onto the root jail itself");
+    if (destReal === srcLeaf) return toolErr("Source and destination are the same");
+    const srcStat = await lstat(srcLeaf).catch(() => null);
+    if (srcStat === null) return toolErr("Source does not exist");
+    if (srcStat.isDirectory() && destReal.startsWith(srcLeaf + path.sep)) {
+      return toolErr("Cannot move a directory inside itself");
+    }
+    await rename(srcLeaf, destReal);
     return toolOk(JSON.stringify({ ok: true, src: parsed.src, dest: parsed.dest }, null, 2));
   } catch (e) {
     return toolErr(e instanceof Error ? e.message : "Access denied");
@@ -379,7 +396,7 @@ export async function handleExecuteCommand(ctx: ToolContext, input: unknown) {
     const res = await executeSandboxed(
       ctx.rootRealPath,
       { command: parsed.command, cwd: parsed.cwd, timeout_ms: parsed.timeout_ms ?? 30000 },
-      { writable: ctx.writableRoot, allowUnsafeShell: ctx.allowUnsafeShell },
+      { writable: ctx.writableRoot, allowUnsafeShell: ctx.allowUnsafeShell, allowNet: ctx.allowNet },
     );
     return toolOk(toToolText(JSON.stringify(res, null, 2)));
   } catch (e) {
