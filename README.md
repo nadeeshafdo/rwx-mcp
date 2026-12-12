@@ -8,6 +8,7 @@ Self-hostable scoped **Read/Write/Execute MCP server** CLI, runnable via `bunx r
 - OAuth 2.1 Authorization Server (PKCE `S256`) + Dynamic Client Registration + static Bearer fallback
 - Canonical path jail for every file op + `bwrap` sandbox for shell execution
 - Dynamic MCP tool registration: only flags you pass (`-r`/`-w`/`-x`) appear in `tools/list`
+- Terminal activity logs emit each tool's exact validated arguments when it starts, then its returned result, outcome, and duration as JSON when it finishes. Logs can include secrets, file contents, search terms, shell commands, and command output; stdout and any captured logs will contain them
 
 ## Install & run
 

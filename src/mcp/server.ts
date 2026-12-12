@@ -23,6 +23,43 @@ export interface McpFactoryOptions {
   allowNet: boolean;
 }
 
+function isToolError(result: unknown): boolean {
+  return typeof result === "object" && result !== null && "isError" in result && result.isError === true;
+}
+
+async function logToolCall<T>(tool: string, args: unknown, invoke: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now();
+  let status: "ok" | "error" = "error";
+  let resultForLog: unknown;
+  let hasResult = false;
+  try {
+    console.log(JSON.stringify({ msg: "tool_call", tool, status: "started", arguments: args }));
+  } catch {
+    // Logging failures must not change the result of a tool operation.
+  }
+  try {
+    const result = await invoke();
+    resultForLog = result;
+    hasResult = true;
+    status = isToolError(result) ? "error" : "ok";
+    return result;
+  } finally {
+    try {
+      console.log(
+        JSON.stringify({
+          msg: "tool_call",
+          tool,
+          status,
+          duration_ms: Date.now() - startedAt,
+          ...(hasResult ? { result: resultForLog } : {}),
+        }),
+      );
+    } catch {
+      // Logging failures must not change the result of a tool operation.
+    }
+  }
+}
+
 export function createMcpServer(opts: McpFactoryOptions): McpServer {
   const server = new McpServer({ name: "rwx-mcp", version: "0.1.0" }, { capabilities: { tools: {} } });
   const ctx: ToolContext = {
@@ -44,7 +81,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           respect_gitignore: z.boolean().optional().default(true),
         },
       },
-      async (args) => handleListDirectory(ctx, args),
+      async (args) => logToolCall("list_directory", args, () => handleListDirectory(ctx, args)),
     );
     server.registerTool(
       "read_file",
@@ -56,7 +93,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           limit_lines: z.number().int().min(1).max(10000).optional().default(2000),
         },
       },
-      async (args) => handleReadFile(ctx, args),
+      async (args) => logToolCall("read_file", args, () => handleReadFile(ctx, args)),
     );
     server.registerTool(
       "search_files",
@@ -69,7 +106,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           max_results: z.number().int().min(1).max(200).optional().default(50),
         },
       },
-      async (args) => handleSearchFiles(ctx, args),
+      async (args) => logToolCall("search_files", args, () => handleSearchFiles(ctx, args)),
     );
     server.registerTool(
       "stat_path",
@@ -77,7 +114,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
         description: "Stat a file/dir inside the jail",
         inputSchema: { path: z.string().min(1) },
       },
-      async (args) => handleStatPath(ctx, args),
+      async (args) => logToolCall("stat_path", args, () => handleStatPath(ctx, args)),
     );
   }
 
@@ -92,7 +129,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           create_dirs: z.boolean().optional().default(false),
         },
       },
-      async (args) => handleWriteFile(ctx, args),
+      async (args) => logToolCall("write_file", args, () => handleWriteFile(ctx, args)),
     );
     server.registerTool(
       "edit_file",
@@ -105,7 +142,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           replace_all: z.boolean().optional().default(false),
         },
       },
-      async (args) => handleEditFile(ctx, args),
+      async (args) => logToolCall("edit_file", args, () => handleEditFile(ctx, args)),
     );
     server.registerTool(
       "create_directory",
@@ -113,7 +150,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
         description: "Create a directory inside the jail",
         inputSchema: { path: z.string().min(1) },
       },
-      async (args) => handleCreateDirectory(ctx, args),
+      async (args) => logToolCall("create_directory", args, () => handleCreateDirectory(ctx, args)),
     );
     server.registerTool(
       "delete_path",
@@ -121,7 +158,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
         description: "Delete a file or directory inside the jail (never the root itself)",
         inputSchema: { path: z.string().min(1) },
       },
-      async (args) => handleDeletePath(ctx, args),
+      async (args) => logToolCall("delete_path", args, () => handleDeletePath(ctx, args)),
     );
     server.registerTool(
       "move_path",
@@ -129,7 +166,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
         description: "Rename/move inside the jail (both source and destination jailed)",
         inputSchema: { src: z.string().min(1), dest: z.string().min(1) },
       },
-      async (args) => handleMovePath(ctx, args),
+      async (args) => logToolCall("move_path", args, () => handleMovePath(ctx, args)),
     );
   }
 
@@ -144,7 +181,7 @@ export function createMcpServer(opts: McpFactoryOptions): McpServer {
           timeout_ms: z.number().int().min(1).max(120000).optional().default(30000),
         },
       },
-      async (args) => handleExecuteCommand(ctx, args),
+      async (args) => logToolCall("execute_command", args, () => handleExecuteCommand(ctx, args)),
     );
   }
 

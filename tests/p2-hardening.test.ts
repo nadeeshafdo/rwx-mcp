@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { test, expect, spyOn } from "bun:test";
 import {
   mkdtempSync,
   mkdirSync,
@@ -448,6 +448,83 @@ async function mintTokenFor(clientId: string, clientSecret: string, scope?: stri
   expect(res.status).toBe(200);
   return ((await res.json()) as { access_token: string }).access_token;
 }
+
+test("tool activity logs include exact arguments, returned results, outcomes, and duration", async () => {
+  await withTempXDG(async () => {
+    const creds = await generateAndSaveConfig({ withStaticBearer: false });
+    const { app, root } = statelessTestApp();
+    const token = await mintTokenFor(creds.clientId, creds.clientSecretPlain, "read write");
+    const sensitivePath = "private-name.txt";
+    const sensitiveContent = "DO_NOT_LOG_THIS_FILE_CONTENT";
+    const consoleSpy = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const write = await mcpPost(app, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "write_file", arguments: { path: sensitivePath, content: sensitiveContent } },
+      });
+      expect(write.status).toBe(200);
+      expect(readFileSync(path.join(root, sensitivePath), "utf8")).toBe(sensitiveContent);
+
+      const read = await mcpPost(app, token, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "read_file", arguments: { path: sensitivePath } },
+      });
+      expect(read.status).toBe(200);
+      const readBody = (await read.json()) as { result?: unknown };
+      expect(JSON.stringify(readBody)).toContain(sensitiveContent);
+
+      const missing = await mcpPost(app, token, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "read_file", arguments: { path: "missing.txt" } },
+      });
+      expect(missing.status).toBe(200);
+      expect(JSON.stringify(await missing.json())).toContain("isError");
+
+      const logs = consoleSpy.mock.calls.map(([line]) => String(line));
+      const events = logs
+        .map((line) => {
+          try {
+            return JSON.parse(line) as {
+              msg?: string;
+              tool?: string;
+              status?: string;
+              duration_ms?: number;
+              arguments?: unknown;
+              result?: unknown;
+            };
+          } catch {
+            return null;
+          }
+        })
+        .filter((event) => event?.msg === "tool_call");
+      const started = events.filter((event) => event?.status === "started");
+      const completed = events.filter((event) => event?.duration_ms !== undefined);
+      expect(started).toHaveLength(3);
+      expect(started.map((event) => event?.tool).sort()).toEqual(["read_file", "read_file", "write_file"]);
+      const writeEvent = started.find((event) => event?.tool === "write_file");
+      const writeArgs = writeEvent?.arguments as { path?: string; content?: string } | undefined;
+      expect(writeArgs?.path).toBe(sensitivePath);
+      expect(writeArgs?.content).toBe(sensitiveContent);
+      expect(logs.join("\\n")).toContain(sensitivePath);
+      expect(logs.join("\\n")).toContain(sensitiveContent);
+      expect(completed).toHaveLength(3);
+      const readSuccess = completed.find((event) => event?.tool === "read_file" && event.status === "ok");
+      expect(readSuccess?.result).toEqual(readBody.result);
+      expect(JSON.stringify(readSuccess?.result)).toContain(sensitiveContent);
+      expect(completed.some((event) => event?.tool === "write_file" && event.status === "ok")).toBe(true);
+      expect(completed.some((event) => event?.tool === "read_file" && event.status === "error")).toBe(true);
+      expect(completed.every((event) => typeof event?.duration_ms === "number")).toBe(true);
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+});
 
 test("stateless: 10 concurrent POST /mcp all succeed with application/json", async () => {
   await withTempXDG(async () => {
