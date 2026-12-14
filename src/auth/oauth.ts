@@ -264,21 +264,88 @@ export function createOAuthState(opts: OAuthOptions): {
     error?: string;
   }): string {
     const { clientId, redirectUri, scope, state, codeChallenge, error } = params;
-    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>rwx-mcp authorization</title>
-<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px}form{border:1px solid #ccc;border-radius:8px;padding:16px}input[type=text],input[type=password]{width:100%;padding:8px;margin:6px 0}button{padding:10px 16px}code{background:#f4f4f4;padding:2px 4px}.err{color:#a00}</style>
-</head><body><h1>Authorize rwx-mcp</h1>
-<p>Client <code>${escapeHtml(clientId)}</code> requests access with scopes <code>${escapeHtml(scope)}</code>.</p>
-<p>Server capabilities: <code>${escapeHtml(capScopes.join(" ") || "(none)")}</code>. Redirect: <code>${escapeHtml(redirectUri)}</code></p>
-<p><strong>Server owner approval required.</strong> Enter the server owner's <code>client_secret</code> (printed once by <code>rwx-mcp --config</code>). It is verified locally against the stored hash and never leaves this server. No other secret is accepted here.</p>
-${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Authorize rwx-mcp</title>
+<style>
+:root{color-scheme:dark;--bg:#000;--grid:rgba(255,255,255,.08);--panel:#1f1f1f;--card-border:rgba(255,255,255,.28);--muted:#a6a6a6;--text:#f2f2f2;--mint:#b8ecb4;--aqua:#84dcd9;--green:#8fd98a;--teal:#3aa8a4;--err:#ff9a9a}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+body{background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);background-size:96px 96px;min-height:100vh;min-height:100dvh;display:flex;justify-content:center;padding:32px 16px}
+.stage{width:100%;max-width:440px;position:relative;margin:auto}
+.badges{display:flex;justify-content:center;gap:12px;margin:0 0 28px;padding:0;list-style:none}
+.badge{width:44px;height:44px;border-radius:8px;display:grid;place-items:center;color:#000}
+.badge svg{width:22px;height:22px;stroke:#000;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.b1{background:var(--mint)}.b2{background:var(--aqua)}.b3{background:var(--green)}.b4{background:var(--teal)}
+.card{background:var(--panel);border:1px solid var(--card-border);border-radius:12px;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.6)}
+.chrome{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.12);background:#171717}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green)}
+.dot:nth-child(2),.dot:nth-child(3){background:rgba(255,255,255,.28)}
+.chrome .url{margin-left:10px;flex:1;min-width:0;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.body{padding:28px 28px 24px}
+.hero{display:flex;flex-direction:column;align-items:center;text-align:center;margin-bottom:22px}
+.hero .icon{width:64px;height:64px;border:1px solid rgba(255,255,255,.35);border-radius:14px;display:grid;place-items:center;margin-bottom:16px}
+.hero .icon svg{width:30px;height:30px;stroke:var(--text);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.01em}
+.sub{margin:6px 0 0;color:var(--muted);font-size:14px;max-width:34ch}
+.facts{border:1px solid rgba(255,255,255,.12);border-radius:8px;margin:0 0 18px;padding:4px 0;background:#161616}
+.fact{display:grid;grid-template-columns:104px 1fr;gap:12px;padding:10px 14px;font-size:13px;border-top:1px solid rgba(255,255,255,.07)}
+.fact:first-child{border-top:0}
+.fact dt{color:var(--muted)}
+.fact dd{margin:0;word-break:break-all}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--mint);background:rgba(184,236,180,.08);padding:1px 6px;border-radius:4px;overflow-wrap:anywhere}
+.notice{display:flex;gap:10px;align-items:flex-start;font-size:13px;color:#d6d6d6;background:rgba(132,220,217,.07);border:1px solid rgba(132,220,217,.25);border-radius:8px;padding:12px 14px;margin:0 0 18px}
+.notice svg{flex:none;width:18px;height:18px;margin-top:1px;stroke:var(--aqua);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.err{display:flex;gap:10px;align-items:center;color:var(--err);background:rgba(255,154,154,.08);border:1px solid rgba(255,154,154,.4);border-radius:8px;padding:10px 14px;margin:0 0 18px;font-size:13px}
+label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+input[type=password]{width:100%;min-height:44px;padding:11px 14px;border-radius:8px;border:1px solid #3a3a3a;background:#0d0d0d;color:var(--text);font:14px ui-monospace,SFMono-Regular,Menlo,monospace;outline:none;transition:border-color .15s,box-shadow .15s}
+input[type=password]:hover{border-color:#555}
+input[type=password]:focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(143,217,138,.22)}
+button{margin-top:16px;width:100%;min-height:44px;padding:12px 16px;border:0;border-radius:8px;background:var(--green);color:#000;font-family:inherit;font-size:15px;font-weight:600;cursor:pointer;transition:filter .15s,transform .05s}
+button:hover{filter:brightness(1.07)}button:active{transform:translateY(1px)}
+button:disabled{opacity:.6;cursor:not-allowed}
+button:focus-visible,input:focus-visible{outline:2px solid var(--aqua);outline-offset:2px}
+.foot{margin:16px 0 0;text-align:center;font-size:12px;color:#8c8c8c}
+@media (max-width:400px){body{padding:24px 12px}.body{padding:20px 18px 18px}.fact{grid-template-columns:88px 1fr;gap:10px;padding:8px 12px}.hero .icon{width:56px;height:56px}.badge{width:40px;height:40px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head><body>
+<main class="stage">
+<ul class="badges" aria-hidden="true">
+<li class="badge b1"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg></li>
+<li class="badge b2"><svg viewBox="0 0 24 24"><path d="M4.5 11.5A8 8 0 0 1 20 11.5c0 3.2-.7 5.8-2 8"/><path d="M6.5 18c.6-5.5 2.8-9 5.5-9s4.9 3.5 5.5 9"/><path d="M9 18c.4-3.8 1.5-6 3-6s2.6 2.2 3 6"/><path d="M12 12.5V18"/></svg></li>
+<li class="badge b3"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/></svg></li>
+<li class="badge b4"><svg viewBox="0 0 24 24"><path d="M12 4v12"/><path d="M12 4L9.8 6.2M12 4l2.2 2.2"/><path d="M12 16v-3l4.2-3.2"/><path d="M12 13l-4.2-2.4"/><circle cx="7.2" cy="10" r="1.5"/><circle cx="17" cy="9.2" r="1.5"/><circle cx="12" cy="18" r="1.5"/></svg></li>
+</ul>
+<section class="card" aria-labelledby="title">
+<div class="chrome" aria-hidden="true"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="url">${escapeHtml(redirectUri)}</span></div>
+<div class="body">
+<header class="hero">
+<div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20"/><path d="M17.5 12v3.5M20 12v2.5"/></svg></div>
+<h1 id="title">Authorize rwx-mcp</h1>
+<p class="sub">An MCP client is requesting access to this server.</p>
+</header>
+<dl class="facts">
+<div class="fact"><dt>Client</dt><dd><code>${escapeHtml(clientId)}</code></dd></div>
+<div class="fact"><dt>Scopes</dt><dd><code>${escapeHtml(scope)}</code></dd></div>
+<div class="fact"><dt>Server offers</dt><dd><code>${escapeHtml(capScopes.join(" ") || "(none)")}</code></dd></div>
+<div class="fact"><dt>Redirect</dt><dd><code>${escapeHtml(redirectUri)}</code></dd></div>
+</dl>
+<p class="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/></svg><span><strong>Server owner approval required.</strong> Enter the owner's <code>client_secret</code> printed once by <code>rwx-mcp --config</code>. It is verified locally against the stored hash and never leaves this server.</span></p>
+${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ""}
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
 <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
 <input type="hidden" name="scope" value="${escapeHtml(scope)}">
 <input type="hidden" name="state" value="${escapeHtml(state ?? "")}">
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge ?? "")}">
-<label>Server owner client_secret (required)<input type="password" name="client_secret" autocomplete="off"></label>
-<button type="submit">Approve</button></form></body></html>`;
+<label for="client_secret">Server owner client_secret (required)</label>
+<input id="client_secret" type="password" name="client_secret" autocomplete="off" required autofocus>
+<button type="submit">Approve access</button>
+</form>
+</div>
+</section>
+<p class="foot">rwx-mcp · Linux-first · OAuth 2.1 + PKCE</p>
+</main>
+</body></html>`;
   }
 
   router.get("/oauth/authorize", (c) => {
